@@ -1,8 +1,11 @@
 # MMDCG-DTA
 
-Official implementation of **A Novel Molecular Mechanics-Informed Semantic
-Fusion Framework via Dynamic Contact Graph for Predicting Drug-Target Binding
-Affinity** (MMDCG-DTA).
+Implementation of **Molecular Mechanics-Guided Semantic Fusion via Dynamic
+Contact Graphs for Predicting Drug-Target Binding Affinity** (MMDCG-DTA).
+
+This revision follows the v3.3 manuscript equations. It requires rebuilding
+the graph caches and retraining from Stage 1. It does not establish which
+code or checkpoints produced previously reported benchmark numbers.
 
 The public entry point implements the complete three-stage curriculum described
 in the paper:
@@ -21,6 +24,33 @@ in the paper:
 Only the main graph-construction, model, training, and test code is included.
 Case-study, virtual-screening, and binding-site-analysis scripts are intentionally
 excluded.
+
+## How the equations map to the model
+
+- Eqs. 1–10 and S1–S5. Each layer applies the gate after neighborhood softmax.
+  The mechanics simulators follow the explicit SiLU formula in S1. Attention,
+  message updates and bridge activations use LeakyReLU with slope 0.2. The
+  contact inputs use the intramolecular encoder outputs at each hierarchy.
+- Eqs. 11–16 and S6–S9. Each recurrent step runs both directions, carrying
+  the reverse bridge state into the next step. Atoms share a bridge within
+  their fragment or residue. Substructures share a bridge within a molecule.
+  Each atom receives its own parent's projected states on both tracks.
+- Eqs. 17–19 and S10. The four mean-pooled substructure streams give 256
+  features. Six bonded means and three unique-pair sums give nine mechanics
+  features. Separate projections supply the GRU's 64-dimensional initial
+  state and single input, respectively.
+- Eqs. 20–23. Each scorer takes two 64-dimensional states, distance and
+  three learned interaction terms (132 inputs). Both directions use
+  `p_keep + 2 * p_add`. The edge loss averages over unique pairs across
+  both hierarchies. Stage 3 freezes the scorers while preserving gradients
+  through their inputs.
+
+`model.forward_with_states(batch)` returns predictions, contact diagnostics
+and the final states. In Eq. 16, the returned atom state `h` supplies the
+angle and torsion means. The returned atom `z` has no path to the readout
+in Eqs. 17–19 or S10. Its exclusive return projection and GRU receive no
+affinity gradient. The earlier intermolecular states still contribute
+through the bridge exchanges and substructure pooling.
 
 ## Installation
 
@@ -49,12 +79,23 @@ Place PDBbind data in this layout:
 
 ```text
 Data/PDBbind_dataset/
-├── core-set/
-└── refined-set/
+├── casf-2013/<id>/<id>_ligand.sdf and <id>_pocket.pdb
+├── casf-2016/<id>/<id>_ligand.sdf and <id>_pocket.pdb
+└── refined-set/<id>/<id>_ligand.sdf and <id>_pocket.pdb
 ```
 
-Place the PDBbind affinity index at `Data/INDEX_data.2016`, then run from the
-repository root:
+Use one directory per original complex ID, including any that cannot be
+parsed. The loader records the panel IDs before structure filtering in
+`Data/casf_2013_ids.json` and `Data/casf_2016_ids.json`.
+
+Place a PDBbind-format affinity index (ID in column 1, pK in column 4) at
+`Data/INDEX_data.2016` or pass `--index-file` to the graph builder. Ensure
+coverage of both panels. If their labels differ, supply a full index for
+each affected panel in the same format at `Data/casf_2013_index.txt` or
+`Data/casf_2016_index.txt`. These override the common index for that panel.
+The graph builder stops if a valid test structure lacks an affinity label.
+
+Run both commands from the repository root.
 
 ```bash
 python -m Data.loader
@@ -75,11 +116,8 @@ Run all three stages:
 python train.py
 ```
 
-The v2.1 intramolecular gates and 64-dimensional readout change checkpoint
-shapes relative to earlier releases. Retrain from Stage 1 rather than loading
-an older Stage-1/2/3 checkpoint.
-
-Or resume an individual stage after its predecessor's checkpoint exists:
+To run an individual stage, use the same data and output directory as its
+predecessor. The pipeline verifies the saved split IDs before resuming.
 
 ```bash
 python train.py --stage 2
@@ -93,18 +131,30 @@ covalent and 64-dimensional non-covalent MLPs, and at most five Stage-2 inner
 iterations with early termination when the topology-change ratio is at or below
 0.01.
 
-The Refined cache is split deterministically into training and validation data,
-after excluding every complex present in the Core cache. Early stopping and
-checkpoint selection use validation RMSE only. The Core set is evaluated once
-after the best Stage-3 checkpoint is restored, and the results are written to
-`results/training/core_test_metrics.json`.
+The training pool excludes the union of the two original test panels, even
+when a test structure fails parsing. The split uses `split_seed` independently
+of the training `seed`. Validation RMSE selects checkpoints. After restoring
+the best Stage-3 checkpoint, the pipeline evaluates the two panels separately.
+
+The default output directory `results/training/` contains `split_ids.json`,
+three best checkpoints, and one `*_predictions.csv` and `*_test_metrics.json`
+per panel (prefixes `casf_2013` and `casf_2016`). RMSE, MAE, SD and PCC use
+the same examples. SD follows Eq. S13, fitting observed pK on predicted pK
+with an intercept and dividing the residual sum of squares by N − 1 before
+taking its square root. Undefined statistics are represented as JSON null.
+
+For older single-Core experiments only, set `legacy_single_core: true` in
+`default.yaml` before preprocessing and use `core-set/` in place of the two
+CASF directories. This mode evaluates a single panel.
 
 ## Verification
 
 The tests exercise exact atom-to-substructure mappings, 4/8 Å graph nesting,
 all three intramolecular gate channels, pair-level reconstruction, group-local
 cross-hierarchy broadcast, independent hierarchy/channel parameters, and
-Stage-3 reconstructor freezing with upstream gradient flow:
+Stage-3 reconstructor freezing with upstream gradient flow. They include
+direct numerical equation checks and a synthetic three-stage CPU run with
+overlapping test IDs, split validation and per-panel metric checks.
 
 ```bash
 python -m unittest discover -s tests -v

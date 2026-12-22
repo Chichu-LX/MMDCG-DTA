@@ -20,11 +20,14 @@ from .hil import (
     AtomLevelInteractiveProtein,
     SubstructureLevelInteractiveLigand,
     SubstructureLevelInteractiveProtein,
+    SubstructureReturn,
 )
 from .mechanics import IntraPhysicalGate
 
 
 class MMDCGDTAModel_Stage1(nn.Module):
+    dynamic_contacts = False
+
     def __init__(self, config):
         super().__init__()
         self.d_atom_hidden = int(config["embedding_dim"])
@@ -107,18 +110,15 @@ class MMDCGDTAModel_Stage1(nn.Module):
             self.d_sub_hidden, covalent_hidden_dim
         )
 
-        fusion_dimension = 4 * self.d_sub_hidden + 9
-        readout_hidden_dim = int(config.get("readout_hidden_dim", 64))
-        self.readout_gru = nn.GRU(
-            input_size=fusion_dimension,
-            hidden_size=readout_hidden_dim,
-            batch_first=True,
-        )
-        self.affinity_regressor = nn.Linear(readout_hidden_dim, 1)
+        self.ligand_return = SubstructureReturn(self.d_sub_hidden, self.d_atom_hidden)
+        self.protein_return = SubstructureReturn(self.d_sub_hidden, self.d_atom_hidden)
 
-    @staticmethod
-    def _batch_size(graph):
-        return len(graph.batch_num_nodes())
+        # Eqs. 17–19: separate projections for the initial state and GRU input.
+        readout_hidden_dim = int(config.get("readout_hidden_dim", 64))
+        self.graph_projection = nn.Linear(4 * self.d_sub_hidden, readout_hidden_dim)
+        self.physics_projection = nn.Linear(9, readout_hidden_dim)
+        self.readout_gru = nn.GRUCell(readout_hidden_dim, readout_hidden_dim)
+        self.affinity_regressor = nn.Linear(readout_hidden_dim, 1)
 
     @staticmethod
     def _batch_group_ids(atom_graph, substructure_graph):
@@ -138,8 +138,9 @@ class MMDCGDTAModel_Stage1(nn.Module):
                 "`python -m Data.build_graph_dataset`"
             )
         local_groups = atom_graph.ndata["group"].long()
-        if torch.any(local_groups < 0):
-            raise ValueError("negative atom-to-substructure group ID")
+        limits = torch.repeat_interleave(sub_counts, atom_counts)
+        if torch.any((local_groups < 0) | (local_groups >= limits)):
+            raise ValueError("atom-to-substructure ID is outside its own complex")
         return local_groups + offsets_per_atom
 
     @staticmethod
@@ -163,8 +164,9 @@ class MMDCGDTAModel_Stage1(nn.Module):
         )
         return totals / counts.clamp_min(1.0)
 
-    def _interaction_terms(
+    def _contact_terms(
         self,
+        hierarchy,
         encoder,
         graph,
         ligand_hidden,
@@ -172,40 +174,49 @@ class MMDCGDTAModel_Stage1(nn.Module):
         ligand_counts,
         protein_counts,
     ):
-        if graph.num_edges() == 0:
-            zeros = torch.zeros(self._batch_size(graph), 1, device=graph.device)
-            return (zeros, zeros.clone(), zeros.clone()), torch.empty(
-                0, 1, device=graph.device
-            )
+        """Encode each unique contact once, then broadcast its gate to both arcs."""
         packed = pack_bipartite_features(
             ligand_hidden, protein_hidden, ligand_counts, protein_counts
         )
         src, dst = graph.edges()
+        pair_ids = graph.edata["pair_id"]
+        distances = graph.edata["dist"]
+        if (
+            graph.num_edges() % 2
+            or not torch.equal(pair_ids[::2], pair_ids[1::2])
+            or not torch.equal(src[::2], dst[1::2])
+            or not torch.equal(dst[::2], src[1::2])
+            or not torch.equal(distances[::2], distances[1::2])
+        ):
+            raise ValueError("each contact must have two adjacent reverse arcs")
+        src, dst = src[::2], dst[::2]
         side = graph.ndata["side"]
-        ligand_features = torch.where(
-            (side[src] == 0).unsqueeze(-1), packed[src], packed[dst]
-        )
-        protein_features = torch.where(
-            (side[src] == 1).unsqueeze(-1), packed[src], packed[dst]
-        )
-        vdw, electrostatic, hydrogen_bond = encoder.mechanics(
-            ligand_features, protein_features, graph.edata["dist"]
-        )
-        physical_weights = torch.sigmoid(
-            encoder.energy_fusion(
-                torch.cat((vdw, electrostatic, hydrogen_bond), dim=-1)
+        if torch.any(side[src] == side[dst]):
+            raise ValueError("a contact must connect opposite molecular sides")
+        ligand_first = side[src] == 0
+        ligand = packed[torch.where(ligand_first, src, dst)]
+        protein = packed[torch.where(ligand_first, dst, src)]
+        distances = distances[::2]
+        # Eqs. 4–6, 10 and 20 all use these same three learned terms.
+        mechanics = torch.cat(encoder.mechanics(ligand, protein, distances), dim=-1)
+        if self.dynamic_contacts:
+            weights, auxiliary = self._reconstruct_contacts(
+                hierarchy, ligand, protein, distances, mechanics
             )
-        )
-        with graph.local_scope():
-            graph.edata["vdw"] = vdw
-            graph.edata["electrostatic"] = electrostatic
-            graph.edata["hydrogen_bond"] = hydrogen_bond
-            # Every undirected candidate is represented by two directed edges.
-            summaries = tuple(
-                0.5 * dgl.readout_edges(graph, key, op="sum")
-                for key in ("vdw", "electrostatic", "hydrogen_bond")
+        else:
+            weights = torch.sigmoid(encoder.energy_fusion(mechanics))
+            auxiliary = {}
+
+        # S5 sums over unique atom pairs. No substructure totals enter the head.
+        summary = None
+        if hierarchy == "atom":
+            counts = graph.batch_num_edges() // 2
+            samples = torch.repeat_interleave(
+                torch.arange(len(counts), device=packed.device), counts
             )
-        return summaries, physical_weights
+            summary = mechanics.new_zeros(len(counts), 3)
+            summary.index_add_(0, samples, mechanics)
+        return weights.repeat_interleave(2, dim=0), summary, auxiliary
 
     @staticmethod
     def _mean_pool(graph, hidden):
@@ -213,18 +224,14 @@ class MMDCGDTAModel_Stage1(nn.Module):
             graph.ndata["readout"] = hidden
             return dgl.readout_nodes(graph, "readout", op="mean")
 
-    def _reconstruct_contacts(self, hierarchy, graph, ligand_hidden, protein_hidden):
-        """Stage-1 hook: physical gates are used instead of dynamic weights."""
-        return None, {}
-
-    def _forward_backbone(self, sample, dynamic_contacts=False):
+    def _forward_backbone(self, sample):
         ligand_atom_graph = sample["ligand_atom_graph"]
         protein_atom_graph = sample["protein_atom_graph"]
         ligand_fragment_graph = sample["ligand_fragment_graph"]
         protein_residue_graph = sample["protein_residue_graph"]
         atom_graph = (
             sample["atom_candidate_graph"]
-            if dynamic_contacts
+            if self.dynamic_contacts
             else sample["atom_interaction_graph"]
         )
         substructure_graph = sample["substructure_interaction_graph"]
@@ -247,20 +254,14 @@ class MMDCGDTAModel_Stage1(nn.Module):
             protein_atom_initial,
             self.atom_intra_physics,
         )
-        atom_physics, atom_physical_weights = self._interaction_terms(
+        atom_weights, atom_physics, atom_auxiliary = self._contact_terms(
+            "atom",
             self.inter_atom_encoder,
             atom_graph,
             ligand_atom_intra,
             protein_atom_intra,
             ligand_atom_counts,
             protein_atom_counts,
-        )
-        atom_weights, atom_auxiliary = (
-            self._reconstruct_contacts(
-                "atom", atom_graph, ligand_atom_intra, protein_atom_intra
-            )
-            if dynamic_contacts
-            else (atom_physical_weights, {})
         )
         ligand_atom_inter, protein_atom_inter = self.inter_atom_encoder(
             atom_graph,
@@ -305,24 +306,15 @@ class MMDCGDTAModel_Stage1(nn.Module):
             protein_sub_input,
             self.substructure_intra_physics,
         )
-        sub_weights, sub_auxiliary = (
-            self._reconstruct_contacts(
-                "substructure", substructure_graph, ligand_sub_intra, protein_sub_intra
-            )
-            if dynamic_contacts
-            else (None, {})
+        sub_contact_gate, _, sub_auxiliary = self._contact_terms(
+            "substructure",
+            self.inter_substructure_encoder,
+            substructure_graph,
+            ligand_sub_intra,
+            protein_sub_intra,
+            ligand_sub_counts,
+            protein_sub_counts,
         )
-        if dynamic_contacts:
-            sub_contact_gate = sub_weights
-        else:
-            _sub_physics, sub_contact_gate = self._interaction_terms(
-                self.inter_substructure_encoder,
-                substructure_graph,
-                ligand_sub_intra,
-                protein_sub_intra,
-                ligand_sub_counts,
-                protein_sub_counts,
-            )
         ligand_sub_inter, protein_sub_inter = self.inter_substructure_encoder(
             substructure_graph,
             ligand_sub_input,
@@ -341,20 +333,32 @@ class MMDCGDTAModel_Stage1(nn.Module):
             protein_sub_intra, protein_sub_inter, protein_sub_groups
         )
 
+        # Eq. 16. Group indices include per-complex offsets in both channels.
+        ligand_h, ligand_z = self.ligand_return(
+            ligand_atom_intra,
+            ligand_atom_inter,
+            ligand_sub_intra,
+            ligand_sub_inter,
+            ligand_groups,
+        )
+        protein_h, protein_z = self.protein_return(
+            protein_atom_intra,
+            protein_atom_inter,
+            protein_sub_intra,
+            protein_sub_inter,
+            protein_groups,
+        )
+
         (
             ligand_bond,
             ligand_angle,
             ligand_torsion,
-        ) = self.atom_intra_physics.graph_summaries(
-            ligand_atom_graph, ligand_atom_intra
-        )
+        ) = self.atom_intra_physics.graph_summaries(ligand_atom_graph, ligand_h)
         (
             protein_bond,
             protein_angle,
             protein_torsion,
-        ) = self.atom_intra_physics.graph_summaries(
-            protein_atom_graph, protein_atom_intra
-        )
+        ) = self.atom_intra_physics.graph_summaries(protein_atom_graph, protein_h)
 
         graph_summary = torch.cat(
             (
@@ -373,17 +377,30 @@ class MMDCGDTAModel_Stage1(nn.Module):
                 protein_bond,
                 protein_angle,
                 protein_torsion,
-                *atom_physics,
+                atom_physics,
             ),
             dim=-1,
         )
-        final_features = torch.cat((graph_summary, physics_summary), dim=-1).unsqueeze(
-            1
+        fused = self.readout_gru(
+            self.physics_projection(physics_summary),
+            self.graph_projection(graph_summary),
         )
-        fused, _ = self.readout_gru(final_features)
-        prediction = self.affinity_regressor(fused.squeeze(1))
-        return prediction, {"atom": atom_auxiliary, "substructure": sub_auxiliary}
+        prediction = self.affinity_regressor(fused)
+        auxiliary = {"atom": atom_auxiliary, "substructure": sub_auxiliary}
+        # Eq. 17 pools only substructure states. Keep both Eq. 16 atom outputs
+        # accessible without appending any extra features to the readout.
+        states = {
+            "ligand": (ligand_h, ligand_z),
+            "protein": (protein_h, protein_z),
+            "graph_summary": graph_summary,
+            "physics_summary": physics_summary,
+        }
+        return prediction, auxiliary, states
+
+    def forward_with_states(self, sample):
+        """Return affinity, per-pair diagnostics and the final representations."""
+        return self._forward_backbone(sample)
 
     def forward(self, sample):
-        prediction, _auxiliary = self._forward_backbone(sample, dynamic_contacts=False)
+        prediction, _, _ = self._forward_backbone(sample)
         return prediction

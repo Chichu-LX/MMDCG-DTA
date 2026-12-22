@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import pickle
@@ -13,6 +14,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
+from .loader import benchmark_names
 from .MMDCG_DTA_Stage1 import MMDCGDTAModel_Stage1
 from .MMDCG_DTA_Stage2 import MMDCGDTAModel_Stage2
 from .MMDCG_DTA_Stage3 import MMDCGDTAModel_Stage3
@@ -89,18 +91,37 @@ def _load_graph_dictionary(path):
 
 def make_loaders(config, data_dir):
     refined = _load_graph_dictionary(data_dir / "refined_set_graphs.pkl")
-    core = _load_graph_dictionary(data_dir / "core_set_graphs.pkl")
-    core_ids = set(core)
-    # CASF Core complexes are evaluation-only even if present in the Refined cache.
-    train_pool = [sample for key, sample in refined.items() if key not in core_ids]
+    panels = {}
+    held_out = set()
+    for name in benchmark_names(config):
+        samples = _load_graph_dictionary(data_dir / f"{name}_graphs.pkl")
+        test_ids = {key.lower() for key in samples}
+        if not samples or len(test_ids) != len(samples):
+            raise ValueError(f"empty or duplicate test IDs in {name}")
+        manifest = data_dir / f"{name}_ids.json"
+        if manifest.exists() or name != "core_set":
+            original_ids = {key.lower() for key in json.loads(manifest.read_text())}
+            if not test_ids.issubset(original_ids):
+                raise ValueError(f"test cache disagrees with {manifest}")
+        else:
+            original_ids = test_ids  # legacy single-Core cache
+        held_out.update(original_ids)
+        panels[name] = list(samples.values())
+        print(f"{name}: {len(test_ids)} of {len(original_ids)} held-out IDs usable")
+
+    # Exclude the union, including IDs that failed parsing on either panel.
+    train_pool = [
+        refined[key] for key in sorted(refined) if key.lower() not in held_out
+    ]
     if len(train_pool) < 2:
         raise ValueError("at least two non-Core training samples are required")
-    rng = random.Random(config["seed"])
+    rng = random.Random(config.get("split_seed", 42))
     rng.shuffle(train_pool)
     validation_size = max(1, int(round(len(train_pool) * config["validation_ratio"])))
+    if validation_size >= len(train_pool):
+        raise ValueError("validation split would leave no training examples")
     validation = train_pool[:validation_size]
     training = train_pool[validation_size:]
-    test = list(core.values())
 
     loader_options = dict(
         batch_size=config["batch_size"],
@@ -110,7 +131,10 @@ def make_loaders(config, data_dir):
     return {
         "train": DataLoader(training, shuffle=True, **loader_options),
         "validation": DataLoader(validation, shuffle=False, **loader_options),
-        "test": DataLoader(test, shuffle=False, **loader_options),
+        "test": {
+            name: DataLoader(panel, shuffle=False, **loader_options)
+            for name, panel in panels.items()
+        },
     }
 
 
@@ -122,24 +146,32 @@ def _prediction(model, batch):
 def regression_metrics(targets, predictions):
     targets = np.asarray(targets, dtype=float).reshape(-1)
     predictions = np.asarray(predictions, dtype=float).reshape(-1)
+    if targets.size == 0 or targets.shape != predictions.shape:
+        raise ValueError(
+            "expected equally sized, nonempty label and prediction vectors"
+        )
+    if not np.isfinite(targets).all() or not np.isfinite(predictions).all():
+        raise ValueError("non-finite labels or predictions")
     rmse = float(np.sqrt(np.mean((targets - predictions) ** 2)))
     mae = float(np.mean(np.abs(targets - predictions)))
-    pcc = (
-        float(np.corrcoef(targets, predictions)[0, 1])
-        if len(targets) > 1
-        else float("nan")
-    )
-    if len(targets) > 1 and np.std(predictions) > 0:
-        slope, intercept = np.polyfit(predictions, targets, 1)
-        residuals = targets - (slope * predictions + intercept)
+    # S13 fits observed y on predictions with an intercept. Centering avoids
+    # an ill-conditioned linear fit for nearly constant prediction vectors.
+    y = targets - targets.mean()
+    p = predictions - predictions.mean()
+    pcc = sd = None  # Undefined statistics are JSON null, never a zero score.
+    if len(targets) > 1:
+        residuals = y
+        if np.ptp(predictions) > 0:
+            residuals = y - p * (np.dot(p, y) / np.dot(p, p))
+            if np.ptp(targets) > 0:
+                pcc = float(np.corrcoef(targets, predictions)[0, 1])
         sd = float(np.sqrt(np.sum(residuals**2) / (len(targets) - 1)))
-    else:
-        sd = float("nan")
     return {"RMSE": rmse, "MAE": mae, "SD": sd, "PCC": pcc}
 
 
-def evaluate(model, loader, device):
+def evaluate(model, loader, device, prediction_file=None):
     model.eval()
+    ids = []
     targets = []
     predictions = []
     with torch.no_grad():
@@ -148,11 +180,20 @@ def evaluate(model, loader, device):
                 continue
             batch = move_batch(batch, device)
             prediction = _prediction(model, batch)
+            ids.extend(batch["compound_id"])
             targets.extend(batch["label"].detach().cpu().reshape(-1).tolist())
             predictions.extend(prediction.detach().cpu().reshape(-1).tolist())
     if not targets:
         raise ValueError("evaluation loader yielded no valid samples")
-    return regression_metrics(targets, predictions)
+    metrics = regression_metrics(targets, predictions)
+    if prediction_file is not None:
+        if len(ids) != len(targets) or len(set(ids)) != len(ids):
+            raise ValueError("expected exactly one prediction per complex")
+        with prediction_file.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["PDB_ID", "Experimental_pK", "Predicted_pK"])
+            writer.writerows(zip(ids, targets, predictions))
+    return metrics
 
 
 def _save_checkpoint(model, path, stage, epoch, validation_metrics):
@@ -173,6 +214,13 @@ def _load_checkpoint(model, path, device, strict):
         raise FileNotFoundError(f"required checkpoint does not exist: {path}")
     payload = torch.load(path, map_location=device)
     state = payload.get("model_state", payload)
+    if not strict:
+        # Only the two new scorers may be absent at the Stage 1 -> 2 transition.
+        expected = {
+            key for key in model.state_dict() if "_edge_reconstructor." not in key
+        }
+        if set(state) != expected:
+            raise ValueError("incompatible backbone checkpoint; retrain from Stage 1")
     return model.load_state_dict(state, strict=strict)
 
 
@@ -363,7 +411,6 @@ def train_stage2(config, loaders, device, output_dir):
 def train_stage3(config, loaders, device, output_dir):
     model = MMDCGDTAModel_Stage3(config).to(device)
     _load_checkpoint(model, output_dir / "stage2_best.pt", device, strict=True)
-    model.freeze_reconstructors()
     return _train_affinity_stage(
         model,
         loaders,
@@ -383,16 +430,36 @@ def run_pipeline(config, data_dir, output_dir, requested_stage="all"):
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     loaders = make_loaders(config, data_dir)
+    splits = {
+        name: [sample["compound_id"] for sample in loader.dataset]
+        for name, loader in (
+            ("train", loaders["train"]),
+            ("validation", loaders["validation"]),
+            *loaders["test"].items(),
+        )
+    }
+    split_file = output_dir / "split_ids.json"
+    if requested_stage in ("2", "3"):
+        if not split_file.exists() or json.loads(split_file.read_text()) != splits:
+            raise ValueError("missing or changed checkpoint splits; rerun Stage 1")
+    else:
+        split_file.write_text(json.dumps(splits, indent=2) + "\n")
     if requested_stage in ("all", "1"):
         train_stage1(config, loaders, device, output_dir)
     if requested_stage in ("all", "2"):
         train_stage2(config, loaders, device, output_dir)
     if requested_stage in ("all", "3"):
         model = train_stage3(config, loaders, device, output_dir)
-        test_metrics = evaluate(model, loaders["test"], device)
-        (output_dir / "core_test_metrics.json").write_text(
-            json.dumps(test_metrics, indent=2) + "\n"
-        )
-        print(f"Held-out Core test metrics: {test_metrics}")
-        return test_metrics
+        results = {}
+        for name, loader in loaders["test"].items():
+            prefix = "core" if name == "core_set" else name
+            metrics = evaluate(
+                model, loader, device, output_dir / f"{prefix}_predictions.csv"
+            )
+            (output_dir / f"{prefix}_test_metrics.json").write_text(
+                json.dumps(metrics, indent=2, allow_nan=False) + "\n"
+            )
+            print(f"Held-out {name} test metrics: {metrics}")
+            results[name] = metrics
+        return results.get("core_set", results)
     return None

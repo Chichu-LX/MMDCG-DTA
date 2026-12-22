@@ -47,7 +47,6 @@ class GATLayer(nn.Module):
         self.node_projection = nn.Linear(in_dim, out_dim, bias=False)
         self.attn_src = nn.Parameter(torch.empty(1, out_dim))
         self.attn_dst = nn.Parameter(torch.empty(1, out_dim))
-        self.bias = nn.Parameter(torch.zeros(out_dim))
         self.activation = nn.LeakyReLU(negative_slope)
         self.reset_parameters()
 
@@ -60,7 +59,7 @@ class GATLayer(nn.Module):
         with graph.local_scope():
             projected = self.node_projection(node_features)
             if graph.num_edges() == 0:
-                return self.activation(torch.zeros_like(projected) + self.bias)
+                return torch.zeros_like(projected)
             graph.ndata["projected"] = projected
             graph.ndata["score_src"] = (projected * self.attn_src).sum(-1, keepdim=True)
             graph.ndata["score_dst"] = (projected * self.attn_dst).sum(-1, keepdim=True)
@@ -73,7 +72,7 @@ class GATLayer(nn.Module):
                 fn.u_mul_e("projected", "attention", "message"),
                 fn.sum("message", "updated"),
             )
-            return self.activation(graph.ndata["updated"] + self.bias)
+            return self.activation(graph.ndata["updated"])
 
 
 class IntraChannel(nn.Module):

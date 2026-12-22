@@ -80,25 +80,13 @@ def featurize_substructure(substructure, node_type="ligand"):
         return features
     elif node_type == "protein":
         # 处理蛋白残基，substructure 为 Biopython 的 Residue 对象
-        # 示例中使用残基中所有原子的平均原子质量作为特征
-        # 构建一个简单的原子质量字典
-        atomic_weights = {
-            "H": 1.008,
-            "C": 12.011,
-            "N": 14.007,
-            "O": 15.999,
-            "S": 32.06,
-            # 可根据需要补充其它元素
-        }
-        weights = []
-        for atom in substructure.get_atoms():
-            elem = atom.element.strip()
-            wt = atomic_weights.get(elem, 0.0)
-            weights.append(wt)
-        if weights:
-            avg_weight = np.mean(weights)
-        else:
-            avg_weight = 0.0
+        # Include all elements in the residue mean, not just H/C/N/O/S.
+        periodic_table = Chem.GetPeriodicTable()
+        weights = [
+            periodic_table.GetAtomicWeight(atom.element.strip().capitalize())
+            for atom in substructure.get_atoms()
+        ]
+        avg_weight = np.mean(weights)
         return np.array([avg_weight], dtype=np.float32)
     else:
         raise ValueError("Unknown node_type: should be 'ligand' or 'protein'")

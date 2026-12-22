@@ -1,5 +1,7 @@
 # Paper-aligned MMDCG-DTA configuration
 seed: 42
+split_seed: 42
+legacy_single_core: false
 batch_size: 16
 validation_ratio: 0.10
 num_workers: 0

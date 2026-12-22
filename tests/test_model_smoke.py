@@ -48,8 +48,8 @@ def intra_graph(features, positions, groups=None, residue=False):
         graph.ndata["group"] = torch.tensor(groups, dtype=torch.long)
     if residue:
         graph.edata["dist"] = torch.linalg.norm(
-            graph.ndata["pos"][torch.tensor(src)]
-            - graph.ndata["pos"][torch.tensor(dst)],
+            graph.ndata["pos"][torch.tensor(src, dtype=torch.long)]
+            - graph.ndata["pos"][torch.tensor(dst, dtype=torch.long)],
             dim=-1,
             keepdim=True,
         )
@@ -256,9 +256,159 @@ class ModelSmokeTest(unittest.TestCase):
         self.assertTrue(torch.allclose(reference[0][2:], changed[0][2:]))
         self.assertTrue(torch.allclose(reference[1][2:], changed[1][2:]))
 
+    def test_static_and_dynamic_gates_are_mutually_exclusive(self):
+        for model_type in (MMDCGDTAModel_Stage1, MMDCGDTAModel_Stage2):
+            model = model_type(CONFIG)
+            for level, encoder in (
+                ("atom", model.inter_atom_encoder),
+                ("substructure", model.inter_substructure_encoder),
+            ):
+                # Reverse the first arc to verify ligand/protein feature ordering.
+                graph = dgl.graph(([1, 0], [0, 1]))
+                graph.ndata["side"] = torch.tensor([0, 1])
+                graph.edata["pair_id"] = torch.tensor([0, 0])
+                graph.edata["dist"] = torch.tensor([[3.0], [3.0]])
+                ligand, protein = torch.randn(2, 1, 64)
+                weights, sums, _ = model._contact_terms(
+                    level, encoder, graph, ligand, protein, [1], [1]
+                )
+                d = graph.edata["dist"][:1]
+                terms = torch.cat(encoder.mechanics(ligand, protein, d), dim=-1)
+                if model_type is MMDCGDTAModel_Stage1:
+                    expected = torch.sigmoid(encoder.energy_fusion(terms))
+                else:
+                    scorer = getattr(model, f"{level}_edge_reconstructor")
+                    probs = scorer(ligand, protein, d, terms).softmax(-1)
+                    expected = probs[:, 1:2] + 2 * probs[:, 2:3]
+                torch.testing.assert_close(weights, expected.repeat(2, 1))
+                if level == "atom":
+                    torch.testing.assert_close(sums, terms)
+                else:
+                    self.assertIsNone(sums)
+
+    def test_input_channels_dynamic_weights_and_readout(self):
+        torch.manual_seed(4)
+        model = MMDCGDTAModel_Stage2(CONFIG)
+        captured = {}
+
+        def capture(key):
+            def hook(module, args, result):
+                captured[key] = (args, result)
+
+            return hook
+
+        for name, module in model.named_modules():
+            if name in {
+                "atom_edge_reconstructor",
+                "substructure_edge_reconstructor",
+                "inter_atom_encoder.mechanics",
+                "inter_substructure_encoder.mechanics",
+                "ligand_substructure_interactive",
+                "protein_substructure_interactive",
+                "readout_gru",
+            }:
+                module.register_forward_hook(capture(name))
+
+        prediction, aux, states = model.forward_with_states(self.batch)
+        for level in ("atom", "substructure"):
+            name = f"{level}_edge_reconstructor"
+            encoder = f"inter_{level}_encoder"
+            args, logits = captured[name]
+            mechanics_args, energy = captured[encoder + ".mechanics"]
+            for actual, expected in zip(args[:3], mechanics_args):
+                torch.testing.assert_close(actual, expected)
+            torch.testing.assert_close(args[3], torch.cat(energy, -1))
+            self.assertEqual(getattr(model, name).network[0].in_features, 132)
+            expected = getattr(model, name).network(torch.cat(args, dim=-1))
+            torch.testing.assert_close(logits, expected)
+            weights = expected.softmax(-1) @ torch.tensor([0.0, 1.0, 2.0])
+            torch.testing.assert_close(aux[level]["weights"].flatten(), weights)
+
+        summary = []
+        for track in (1, 0):
+            for side, graph in (
+                ("ligand", "ligand_fragment_graph"),
+                ("protein", "protein_residue_graph"),
+            ):
+                streams = captured[f"{side}_substructure_interactive"][1]
+                counts = self.batch[graph].batch_num_nodes().tolist()
+                summary.append(
+                    torch.stack([s.mean(0) for s in streams[track].split(counts)])
+                )
+        torch.testing.assert_close(states["graph_summary"], torch.cat(summary, dim=1))
+
+        n_pairs = (self.batch["atom_candidate_graph"].batch_num_edges() // 2).tolist()
+        energy = captured["atom_edge_reconstructor"][0][3]
+        pair_sum = torch.stack([e.sum(0) for e in energy.split(n_pairs)])
+        bonded = []
+        for side in ("ligand", "protein"):
+            graph = self.batch[side + "_atom_graph"]
+            h, z = states[side]
+            self.assertEqual(h.shape, z.shape)
+            bonded.extend(model.atom_intra_physics.graph_summaries(graph, h))
+        expected_physics = torch.cat([*bonded, pair_sum], dim=1)
+        torch.testing.assert_close(states["physics_summary"], expected_physics)
+        self.assertEqual(expected_physics.shape, (2, 9))
+        x = model.physics_projection(expected_physics)
+        prior = model.graph_projection(states["graph_summary"])
+        torch.testing.assert_close(captured["readout_gru"][0], (x, prior))
+        torch.testing.assert_close(
+            prediction, model.affinity_regressor(model.readout_gru(x, prior))
+        )
+
+    def test_frozen_scorers_still_differentiate_all_physical_inputs(self):
+        model = MMDCGDTAModel_Stage3({**CONFIG, "use_checkpoint": True})
+        prediction, aux = model(self.batch)
+        for level, encoder in (
+            ("atom", model.inter_atom_encoder),
+            ("substructure", model.inter_substructure_encoder),
+        ):
+            simulators = encoder.mechanics
+            params = [
+                m[0].weight
+                for m in (
+                    simulators.vdw_simulator,
+                    simulators.electrostatic_simulator,
+                    simulators.hydrogen_bond_simulator,
+                )
+            ]
+            gradients = torch.autograd.grad(
+                aux[level]["weights"].sum(), params, retain_graph=True
+            )
+            for grad in gradients:
+                self.assertGreater(grad.abs().sum().item(), 0)
+        prediction.sum().backward()
+        for layer in (model.ligand_return, model.protein_return):
+            self.assertIsNotNone(layer.intra_projection.weight.grad)
+            # Eq. 16 also produces z, but Eq. 17 pools only substructures.
+            self.assertIsNone(layer.inter_projection.weight.grad)
+            self.assertIsNone(layer.inter_gru.weight_ih.grad)
+
+    def test_empty_contact_graph_and_mixed_batch(self):
+        empty = sample(2.0, [0, 0], [0, 0], 1, 1)
+        for key in ("protein_atom_graph", "protein_residue_graph"):
+            empty[key].ndata["pos"][:, 1] += 100
+        for key, cutoff in (
+            ("atom_interaction_graph", 4.0),
+            ("atom_candidate_graph", 8.0),
+        ):
+            empty[key] = build_atom_interaction_graph(
+                empty["ligand_atom_graph"], empty["protein_atom_graph"], cutoff
+            )
+        empty["substructure_interaction_graph"] = build_substructure_interaction_graph(
+            empty["ligand_fragment_graph"], empty["protein_residue_graph"], 8.0
+        )
+        other = sample(0.0, [0, 0, 1], [0, 1], 2, 2)
+        model = MMDCGDTAModel_Stage2(CONFIG).eval()
+        alone, aux, states = model.forward_with_states(collate_samples([empty]))
+        self.assertEqual(aux["atom"]["weights"].shape, (0, 1))
+        self.assertEqual(states["physics_summary"][0, 6:].abs().sum().item(), 0)
+        mixed, _ = model(collate_samples([other, empty]))
+        torch.testing.assert_close(alone[0], mixed[1], rtol=1e-5, atol=1e-6)
+        self.assertTrue(torch.isfinite(mixed).all())
+
     def test_stage3_freezes_both_reconstructors(self):
         model = MMDCGDTAModel_Stage3(CONFIG)
-        model.freeze_reconstructors()
         self.assertTrue(
             all(
                 not parameter.requires_grad

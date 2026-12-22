@@ -21,22 +21,9 @@ def _finite(values: np.ndarray) -> np.ndarray:
 
 
 def safe_read_sdf(sdf_content: str, sample_name: str = "") -> Optional[Chem.Mol]:
-    mol = Chem.MolFromMolBlock(sdf_content, removeHs=False)
+    mol = Chem.MolFromMolBlock(sdf_content, removeHs=False, sanitize=True)
     if mol is None:
-        mol = Chem.MolFromMolBlock(sdf_content, removeHs=False, sanitize=False)
-        if mol is None:
-            return None
-        try:
-            mol.UpdatePropertyCache(strict=False)
-            Chem.SanitizeMol(
-                mol,
-                sanitizeOps=Chem.SANITIZE_ALL
-                ^ Chem.SANITIZE_PROPERTIES
-                ^ Chem.SANITIZE_CLEANUP,
-            )
-            Chem.GetSymmSSSR(mol)
-        except Exception:
-            return None
+        return None
     try:
         AllChem.ComputeGasteigerCharges(mol)
     except Exception:
@@ -104,6 +91,8 @@ def build_ligand_atom_graph(
         group[list(atom_ids)] = group_id
 
     conformer = mol.GetConformer()
+    if not np.isfinite(conformer.GetPositions()).all():
+        return _empty_graph()
     features = _finite(np.asarray([featurize_atom(atom) for atom in mol.GetAtoms()]))
     if np.any(features[:, 3] < 0):
         return _empty_graph()
@@ -138,23 +127,9 @@ def build_protein_atom_graph(
     protein_pdb_content: str, sample_name: str = ""
 ) -> dgl.DGLGraph:
     mol = Chem.MolFromPDBBlock(protein_pdb_content, removeHs=False, sanitize=True)
-    if mol is None:
-        mol = Chem.MolFromPDBBlock(protein_pdb_content, removeHs=False, sanitize=False)
     if mol is None or mol.GetNumConformers() == 0:
         return _empty_graph()
     try:
-        mol.UpdatePropertyCache(strict=False)
-        Chem.SanitizeMol(
-            mol,
-            sanitizeOps=(
-                Chem.SanitizeFlags.SANITIZE_PROPERTIES
-                | Chem.SanitizeFlags.SANITIZE_SYMMRINGS
-                | Chem.SanitizeFlags.SANITIZE_KEKULIZE
-                | Chem.SanitizeFlags.SANITIZE_SETAROMATICITY
-                | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
-                | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION
-            ),
-        )
         AllChem.ComputeGasteigerCharges(mol)
         residues = _protein_residues(protein_pdb_content)
     except Exception:
@@ -182,6 +157,8 @@ def build_protein_atom_graph(
 
     old_to_new = {old: new for new, old in enumerate(selected)}
     conformer = mol.GetConformer()
+    if not np.isfinite(conformer.GetPositions()).all():
+        return _empty_graph()
     features = _finite(
         np.asarray([featurize_atom(mol.GetAtomWithIdx(i)) for i in selected])
     )
@@ -277,6 +254,8 @@ def build_ligand_fragment_graph(
         return _empty_graph()
     fragments, memberships = _brics_partition(mol)
     conformer = mol.GetConformer()
+    if not np.isfinite(conformer.GetPositions()).all():
+        return _empty_graph()
     positions = _finite(
         np.asarray(
             [

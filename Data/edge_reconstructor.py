@@ -8,13 +8,16 @@ class EdgeReconstructor(nn.Module):
     def __init__(self, input_dim, hidden_dim=64):
         super().__init__()
         self.network = nn.Sequential(
-            nn.Linear(2 * input_dim + 1, hidden_dim),
+            nn.Linear(2 * input_dim + 4, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, hidden_dim),
             nn.ReLU(),
             nn.Linear(hidden_dim, 3),
         )
 
-    def forward(self, ligand_features, protein_features, distances):
-        inputs = torch.cat((ligand_features, protein_features, distances), dim=-1)
+    def forward(self, ligand_features, protein_features, distances, mechanics):
+        """Eq. 20 orders the last four entries as d, vdW, electrostatic, H-bond."""
+        inputs = torch.cat(
+            (ligand_features, protein_features, distances, mechanics), dim=-1
+        )
         return self.network(inputs)

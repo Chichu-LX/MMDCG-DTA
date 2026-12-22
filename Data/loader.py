@@ -1,8 +1,18 @@
 """Parse PDBbind Core/Refined directories into raw structure dictionaries."""
 
 import argparse
+import json
 import pickle
 from pathlib import Path
+
+import yaml
+
+
+def benchmark_names(config):
+    """The paper holds out both panels together. Retain explicit legacy mode."""
+    if config.get("legacy_single_core", False):
+        return ("core_set",)
+    return ("casf_2013", "casf_2016")
 
 
 def load_complex_data(dataset_path):
@@ -31,17 +41,25 @@ def main():
         "--dataset-dir", type=Path, default=Path("Data/PDBbind_dataset")
     )
     parser.add_argument("--output-dir", type=Path, default=Path("Data"))
+    parser.add_argument("--config", type=Path, default=Path("default.yaml"))
     args = parser.parse_args()
+    config = yaml.safe_load(args.config.read_text())
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    for directory_name, output_name in (
-        ("core-set", "core_set.pkl"),
-        ("refined-set", "refined_set.pkl"),
-    ):
-        source = args.dataset_dir / directory_name
+    panels = benchmark_names(config)
+    for split in (*panels, "refined_set"):
+        source = args.dataset_dir / split.replace("_", "-")
         if not source.exists():
             raise FileNotFoundError(source)
+        if split in panels:
+            # Keep the original membership even for missing or unparseable entries.
+            ids = sorted(
+                path.name.lower() for path in source.iterdir() if path.is_dir()
+            )
+            if not ids or len(ids) != len(set(ids)):
+                raise ValueError(f"empty or duplicate test IDs in {source}")
+            (args.output_dir / f"{split}_ids.json").write_text(json.dumps(ids) + "\n")
         data = load_complex_data(source)
-        destination = args.output_dir / output_name
+        destination = args.output_dir / f"{split}.pkl"
         with destination.open("wb") as handle:
             pickle.dump(data, handle)
         print(f"Saved {len(data)} complexes to {destination}")
