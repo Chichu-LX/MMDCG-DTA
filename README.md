@@ -3,7 +3,7 @@
 Implementation of **Molecular Mechanics-Guided Semantic Fusion via Dynamic
 Contact Graphs for Predicting Drug-Target Binding Affinity** (MMDCG-DTA).
 
-This revision follows the v3.3 manuscript equations. It requires rebuilding
+This revision updates the v3.3 readout in Eq. 17. It requires rebuilding
 the graph caches and retraining from Stage 1. It does not establish which
 code or checkpoints produced previously reported benchmark numbers.
 
@@ -35,8 +35,8 @@ excluded.
   the reverse bridge state into the next step. Atoms share a bridge within
   their fragment or residue. Substructures share a bridge within a molecule.
   Each atom receives its own parent's projected states on both tracks.
-- Eqs. 17–19 and S10. The four mean-pooled substructure streams give 256
-  features. Six bonded means and three unique-pair sums give nine mechanics
+- Eqs. 17–19 and S10. The four pooled streams give 256 features.
+  Six bonded means and three unique-pair sums give nine mechanics
   features. Separate projections supply the GRU's 64-dimensional initial
   state and single input, respectively.
 - Eqs. 20–23. Each scorer takes two 64-dimensional states, distance and
@@ -46,11 +46,20 @@ excluded.
   through their inputs.
 
 `model.forward_with_states(batch)` returns predictions, contact diagnostics
-and the final states. In Eq. 16, the returned atom state `h` supplies the
-angle and torsion means. The returned atom `z` has no path to the readout
-in Eqs. 17–19 or S10. Its exclusive return projection and GRU receive no
-affinity gradient. The earlier intermolecular states still contribute
-through the bridge exchanges and substructure pooling.
+and the final states. The returned atom state `h` in Eq. 16 supplies the
+angle and torsion means. For each fragment or residue, Eq. 17 averages
+its substructure `z` with the mean of its own returned atom states `z`.
+Pooling these vectors gives each parent equal weight. The two intramolecular
+streams remain substructure means. Both scales use the same hidden width.
+For a molecule with K parents, an atom in a parent of size n has coefficient
+1/(2 K n) in its intermolecular summary. This creates a differentiable
+affinity path through both return projections and GRUs, with no extra
+trainable parameters. The Stage-2 edge-only update still freezes the backbone.
+
+Checkpoints record `readout_version=parent_mean_z_v1`. Earlier weights fit
+the same dimensions but trained a different mapping. Use a fresh output
+directory and restart from Stage 1. The tests check the analytical derivative
+and an Adam update on both return branches during each affinity step.
 
 ## Installation
 
@@ -159,6 +168,11 @@ overlapping test IDs, split validation and per-panel metric checks.
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+To print the gradient norms for the controlled readout comparison, run
+`PYTHONPATH=. python tests/verify_readout.py` on the CPU from the repository
+root. This uses a fixed initialization and a synthetic two-graph batch for
+each model class. The output measures gradient connectivity only.
 
 ## License
 

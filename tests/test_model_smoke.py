@@ -332,9 +332,21 @@ class ModelSmokeTest(unittest.TestCase):
             ):
                 streams = captured[f"{side}_substructure_interactive"][1]
                 counts = self.batch[graph].batch_num_nodes().tolist()
-                summary.append(
-                    torch.stack([s.mean(0) for s in streams[track].split(counts)])
-                )
+                per_molecule = []
+                atoms = self.batch[side + "_atom_graph"]
+                sizes = atoms.batch_num_nodes().tolist()
+                for sub, z, group in zip(
+                    streams[track].split(counts),
+                    states[side][1].split(sizes),
+                    atoms.ndata["group"].split(sizes),
+                ):
+                    if track == 0:
+                        within = torch.stack(
+                            [z[group == k].mean(0) for k in range(len(sub))]
+                        )
+                        sub = (sub + within) / 2
+                    per_molecule.append(sub.mean(0))
+                summary.append(torch.stack(per_molecule))
         torch.testing.assert_close(states["graph_summary"], torch.cat(summary, dim=1))
 
         n_pairs = (self.batch["atom_candidate_graph"].batch_num_edges() // 2).tolist()
@@ -380,9 +392,79 @@ class ModelSmokeTest(unittest.TestCase):
         prediction.sum().backward()
         for layer in (model.ligand_return, model.protein_return):
             self.assertIsNotNone(layer.intra_projection.weight.grad)
-            # Eq. 16 also produces z, but Eq. 17 pools only substructures.
-            self.assertIsNone(layer.inter_projection.weight.grad)
-            self.assertIsNone(layer.inter_gru.weight_ih.grad)
+            self.assertIsNotNone(layer.inter_projection.weight.grad)
+            self.assertIsNotNone(layer.inter_gru.weight_ih.grad)
+
+    def test_activation_functions_follow_supplement_s1(self):
+        model = MMDCGDTAModel_Stage2(CONFIG)
+        # Each resolution has three intramolecular and three contact simulators.
+        sims = [
+            model.atom_intra_physics,
+            model.substructure_intra_physics,
+            model.inter_atom_encoder.mechanics,
+            model.inter_substructure_encoder.mechanics,
+        ]
+        for group in sims:
+            hidden = [m for m in group.modules() if isinstance(m, torch.nn.SiLU)]
+            self.assertEqual(len(hidden), 3)
+        for scorer in model.reconstructors:
+            self.assertIsInstance(scorer.network[1], torch.nn.ReLU)
+            self.assertIsInstance(scorer.network[3], torch.nn.ReLU)
+        for module in model.modules():
+            if hasattr(module, "activation"):
+                self.assertIsInstance(module.activation, torch.nn.LeakyReLU)
+                self.assertEqual(module.activation.negative_slope, 0.2)
+
+    def test_parent_normalized_readout_jacobian(self):
+        model = MMDCGDTAModel_Stage1(CONFIG)
+        graph = dgl.batch([dgl.graph(([], []), num_nodes=k) for k in (2, 1)])
+        group = torch.tensor([0, 0, 1, 2, 2, 2])
+        z = torch.randn(6, 64, requires_grad=True)
+        sub = torch.randn(3, 64, requires_grad=True)
+        pooled = model._pool_inter(graph, sub, z, group)
+        # One complex with parents of sizes two and one. The second complex
+        # must have zero derivative with respect to this first output.
+        dz, ds = torch.autograd.grad(pooled[0].sum(), (z, sub))
+        atom = torch.tensor([1 / 8, 1 / 8, 1 / 4, 0, 0, 0])[:, None]
+        parent = torch.tensor([1 / 4, 1 / 4, 0])[:, None]
+        torch.testing.assert_close(dz, atom.expand_as(z))
+        torch.testing.assert_close(ds, parent.expand_as(sub))
+
+    def test_return_z_is_trained_in_every_affinity_step(self):
+        for cls in (MMDCGDTAModel_Stage1, MMDCGDTAModel_Stage2, MMDCGDTAModel_Stage3):
+            with self.subTest(stage=cls.__name__):
+                torch.manual_seed(17)
+                model = cls({**CONFIG, "use_checkpoint": True}).train()
+                if cls is MMDCGDTAModel_Stage2:
+                    _set_stage2_trainable(model, reconstructors=False)
+                optimizer = torch.optim.Adam(
+                    [p for p in model.parameters() if p.requires_grad],
+                    lr=5e-5 if cls is MMDCGDTAModel_Stage2 else 1e-4,
+                )
+                prediction, _, states = model.forward_with_states(self.batch)
+                tracked = {}
+                for side in ("ligand", "protein"):
+                    z = states[side][1]
+                    z.retain_grad()
+                    layer = getattr(model, side + "_return")
+                    tracked[side] = [
+                        z,
+                        layer.inter_projection.weight,
+                        *layer.inter_gru.parameters(),
+                    ]
+                loss = torch.nn.functional.mse_loss(prediction, self.batch["label"])
+                loss.backward()
+                before = {}
+                for side, tensors in tracked.items():
+                    for tensor in tensors:
+                        self.assertIsNotNone(tensor.grad)
+                        self.assertTrue(torch.isfinite(tensor.grad).all())
+                        self.assertGreater(tensor.grad.norm().item(), 0)
+                    before[side] = [t.detach().clone() for t in tensors[1:]]
+                optimizer.step()
+                for side, weights in before.items():
+                    for w, param in zip(weights, tracked[side][1:]):
+                        self.assertFalse(torch.equal(w, param))
 
     def test_empty_contact_graph_and_mixed_batch(self):
         empty = sample(2.0, [0, 0], [0, 0], 1, 1)

@@ -189,6 +189,10 @@ class GraphMappingTest(unittest.TestCase):
                     self.assertTrue(torch.equal(value, final[key]))
             readout = "affinity_regressor.weight"
             self.assertFalse(torch.equal(previous[readout], final[readout]))
+            # Old readouts have identical widths. Shapes alone cannot identify them.
+            torch.save({"model_state": previous}, out / "stage2_best.pt")
+            with self.assertRaisesRegex(ValueError, "incompatible affinity readout"):
+                training.run_pipeline(config, cache, out, "3")
             (out / "split_ids.json").write_text("{}")
             with self.assertRaisesRegex(ValueError, "changed checkpoint splits"):
                 training.run_pipeline(config, cache, out, "3")

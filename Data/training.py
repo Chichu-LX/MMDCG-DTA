@@ -200,6 +200,7 @@ def _save_checkpoint(model, path, stage, epoch, validation_metrics):
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
+            "readout_version": model.readout_version,
             "stage": stage,
             "epoch": epoch,
             "validation_metrics": validation_metrics,
@@ -213,7 +214,10 @@ def _load_checkpoint(model, path, device, strict):
     if not path.exists():
         raise FileNotFoundError(f"required checkpoint does not exist: {path}")
     payload = torch.load(path, map_location=device)
-    state = payload.get("model_state", payload)
+    # The old and new heads have the same tensor shapes but different semantics.
+    if payload.get("readout_version") != model.readout_version:
+        raise ValueError("incompatible affinity readout; retrain from Stage 1")
+    state = payload["model_state"]
     if not strict:
         # Only the two new scorers may be absent at the Stage 1 -> 2 transition.
         expected = {

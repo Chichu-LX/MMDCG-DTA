@@ -27,6 +27,7 @@ from .mechanics import IntraPhysicalGate
 
 class MMDCGDTAModel_Stage1(nn.Module):
     dynamic_contacts = False
+    readout_version = "parent_mean_z_v1"
 
     def __init__(self, config):
         super().__init__()
@@ -34,6 +35,8 @@ class MMDCGDTAModel_Stage1(nn.Module):
         self.d_sub_hidden = int(
             config.get("substructure_embedding_dim", self.d_atom_hidden)
         )
+        if self.d_atom_hidden != self.d_sub_hidden:
+            raise ValueError("Eq. 17 requires equal atom and substructure dimensions")
         self.use_checkpoint = bool(config.get("use_checkpoint", True))
         negative_slope = float(config["inter_negative_slope"])
         temperature = float(config.get("hil_temperature", 1.0))
@@ -224,6 +227,11 @@ class MMDCGDTAModel_Stage1(nn.Module):
             graph.ndata["readout"] = hidden
             return dgl.readout_nodes(graph, "readout", op="mean")
 
+    def _pool_inter(self, graph, sub_z, atom_z, groups):
+        """Eq. 17: average within each parent before pooling across parents."""
+        local_z = self._group_mean(atom_z, groups, graph.num_nodes())
+        return self._mean_pool(graph, 0.5 * (sub_z + local_z))
+
     def _forward_backbone(self, sample):
         ligand_atom_graph = sample["ligand_atom_graph"]
         protein_atom_graph = sample["protein_atom_graph"]
@@ -364,8 +372,12 @@ class MMDCGDTAModel_Stage1(nn.Module):
             (
                 self._mean_pool(ligand_fragment_graph, ligand_sub_intra),
                 self._mean_pool(protein_residue_graph, protein_sub_intra),
-                self._mean_pool(ligand_fragment_graph, ligand_sub_inter),
-                self._mean_pool(protein_residue_graph, protein_sub_inter),
+                self._pool_inter(
+                    ligand_fragment_graph, ligand_sub_inter, ligand_z, ligand_groups
+                ),
+                self._pool_inter(
+                    protein_residue_graph, protein_sub_inter, protein_z, protein_groups
+                ),
             ),
             dim=-1,
         )
@@ -387,8 +399,7 @@ class MMDCGDTAModel_Stage1(nn.Module):
         )
         prediction = self.affinity_regressor(fused)
         auxiliary = {"atom": atom_auxiliary, "substructure": sub_auxiliary}
-        # Eq. 17 pools only substructure states. Keep both Eq. 16 atom outputs
-        # accessible without appending any extra features to the readout.
+        # Both returned tracks contribute to affinity: h via S10, z via Eq. 17.
         states = {
             "ligand": (ligand_h, ligand_z),
             "protein": (protein_h, protein_z),
